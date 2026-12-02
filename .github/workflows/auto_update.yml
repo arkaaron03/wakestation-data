@@ -2,8 +2,8 @@ name: Auto Update Stations
 
 on:
   schedule:
-    - cron: '0 3 1 * *'   # 매달 1일 오전 3시(UTC, 한국시간 낮 12시) 자동 실행
-  workflow_dispatch:       # 원할 때 수동으로 바로 실행하는 버튼 활성화
+    - cron: '0 3 1 * *'
+  workflow_dispatch:
 
 jobs:
   update:
@@ -14,12 +14,21 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install requests
+      - name: Install osmium and extract Korea transit data
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          curl -L -s -o korea.osm.pbf https://download.geofabrik.de/asia/south-korea-latest.osm.pbf
+          osmium tags-filter korea.osm.pbf n/railway=station n/railway=halt n/highway=bus_stop -o transit.osm.pbf
+          osmium export transit.osm.pbf -f geojson -o transit.geojson
+          rm -f korea.osm.pbf transit.osm.pbf
       - name: Run station fetcher
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
         run: python update_stations.py
       - name: Commit changes
         run: |
+          rm -f transit.geojson
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add stations.csv version.txt
