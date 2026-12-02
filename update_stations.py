@@ -49,22 +49,32 @@ if os.path.exists("transit.geojson"):
             geo = json.load(f)
         for feat in geo.get("features", []):
             geom = feat.get("geometry") or {}
-            if geom.get("type") != "Point":
-                continue
+            gtype = geom.get("type")
             coords = geom.get("coordinates") or []
-            if len(coords) < 2:
-                continue
-            lng, lat = coords[0], coords[1]
-            props = feat.get("properties") or {}
-            name = props.get("name:ko") or props.get("name") or ""
-            if not name:
+            if gtype == "Point" and len(coords) >= 2:
+                lng, lat = coords[0], coords[1]
+            elif gtype == "Polygon" and coords and coords[0]:
+                pts = coords[0]
+                lng = sum(p[0] for p in pts) / len(pts)
+                lat = sum(p[1] for p in pts) / len(pts)
+            elif gtype == "MultiPolygon" and coords and coords[0] and coords[0][0]:
+                pts = coords[0][0]
+                lng = sum(p[0] for p in pts) / len(pts)
+                lat = sum(p[1] for p in pts) / len(pts)
+            else:
                 continue
 
-            is_subway = (props.get("station") == "subway") or (props.get("subway") == "yes")
-            if is_subway:
+            props = feat.get("properties") or {}
+            name = props.get("name:ko") or props.get("name") or ""
+            if not name or props.get("disused") == "yes":
+                continue
+
+            if props.get("railway") in ("station", "halt"):
+                if "신호" in name or "폐역" in name:
+                    continue
                 if not name.endswith("역"):
                     name += "역"
-                line_info = props.get("line") or props.get("network") or props.get("operator") or "지하철"
+                line_info = props.get("line") or props.get("network") or props.get("operator") or "지하철·전철"
                 add_row(name, "SUBWAY", line_info, lat, lng)
             elif props.get("highway") == "bus_stop":
                 ref = clean_text(props.get("ref") or props.get("local_ref") or "").replace("-", "")
