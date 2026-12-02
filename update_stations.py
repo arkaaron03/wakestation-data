@@ -24,66 +24,104 @@ def add_row(name, stype, sub, lat, lng):
         seen.add(key)
         rows.append(f"{name},{stype},{sub},{f_lat:.6f},{f_lng:.6f}")
 
-# 1. 전국 지하철역 데이터 (공공 검증 데이터셋에서 안정적으로 추출)
-subway_sources = [
-    "https://raw.githubusercontent.com/yookyungkho/Dacon2020_Guide-for-your-safe-homecoming/master/subway_info.csv",
-    "https://raw.githubusercontent.com/parkjihyung/foundingmetro/master/%EC%A7%80%ED%95%98%EC%B2%A0%EC%97%AD%EC%A0%95%EB%B3%B4.csv"
-]
-
-for src in subway_sources:
-    try:
-        res = requests.get(src, timeout=15)
-        if res.status_code == 200:
-            lines = res.content.decode('utf-8', errors='ignore').splitlines()
-            for line in lines[1:]:
-                parts = [p.strip().replace('"', '') for p in line.split(",")]
-                if len(parts) >= 4:
-                    # 역명, 호선, 위도, 경도 추출
-                    s_name = parts[1] if len(parts) > 1 else ""
-                    s_line = parts[2] if len(parts) > 2 else "지하철"
-                    s_lat = parts[-2]
-                    s_lng = parts[-1]
-                    if not s_name.endswith("역"):
-                        s_name += "역"
-                    add_row(s_name, "SUBWAY", s_line, s_lat, s_lng)
-    except Exception as e:
-        print("지하철 데이터 로드 오류:", e)
-
-# 2. 공공데이터포털 TAGO 버스정류소 API (서울, 경기 및 주요 광역시 우선 순회)
-major_cities = [
-    ("11", "서울특별시"), ("31", "경기도"), ("21", "부산광역시"),
-    ("22", "대구광역시"), ("23", "인천광역시"), ("24", "광주광역시"),
-    ("25", "대전광역시"), ("26", "울산광역시"), ("38", "세종특별자치시")
-]
-
-encoded_key = urllib.parse.quote(API_KEY) if "%" not in API_KEY else API_KEY
-
-for code, cname in major_cities:
-    for page in range(1, 15): # 주요 정류장 페이지 수집
+def fetch_overpass(query):
+    urls = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter"
+    ]
+    for url in urls:
         try:
-            url = f"https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnNoList?serviceKey={encoded_key}&cityCode={code}&numOfRows=1000&pageNo={page}&_type=json"
-            br = requests.get(url, timeout=15)
-            if br.status_code != 200:
-                break
-            items = br.json().get("response", {}).get("body", {}).get("items", {})
-            if isinstance(items, dict):
-                items = items.get("item", [])
-            if not items:
-                break
-            if isinstance(items, dict):
-                items = [items]
-            for it in items:
-                nodeno = clean_text(it.get("nodeno"))
-                sub = f"{cname} · {nodeno}" if nodeno else cname
-                add_row(it.get("nodenm"), "BUS", sub, it.get("gpslati"), it.get("gpslong"))
-            if len(items) < 1000:
-                break
-        except Exception:
-            break
+            r = requests.post(url, data={"data": query}, timeout=90)
+            if r.status_code == 200:
+                return r.json().get("elements", [])
+        except Exception as e:
+            print("Overpass 재시도:", url, e)
+    return []
 
-print(f"최종 수집 건수: {len(rows)}")
+# 1. 전국 지하철역 수집 (Overpass API)
+subway_q = """
+[out:json][timeout:60];
+area["ISO3166-1"="KR"][admin_level=2]->.kr;
+(
+  node["railway"="station"]["station"="subway"](area.kr);
+  node["railway"="station"]["subway"="yes"](area.kr);
+);
+out body;
+"""
+sub_elems = fetch_overpass(subway_q)
+for el in sub_elems:
+    tags = el.get("tags", {})
+    name = tags.get("name:ko") or tags.get("name") or ""
+    if not name:
+        continue
+    if not name.endswith("역"):
+        name = name + "역"
+    line_info = tags.get("line") or tags.get("network") or tags.get("operator") or "지하철"
+    add_row(name, "SUBWAY", line_info, el.get("lat"), el.get("lon"))
+print("수집된 지하철역:", sum(1 for r in rows if ",SUBWAY," in r))
 
-if len(rows) >= 50:
+# 2. 서울 + 경기 버스정류장 수집 (TAGO에 누락된 수도권 보완)
+for area_name in ["서울특별시", "경기도"]:
+    bus_q = f"""
+    [out:json][timeout:60];
+    area["ISO3166-1"="KR"][admin_level=2]->.kr;
+    area["name"="{area_name}"](area.kr)->.target;
+    node["highway"="bus_stop"](area.target);
+    out body;
+    """
+    b_elems = fetch_overpass(bus_q)
+    for el in b_elems:
+        tags = el.get("tags", {})
+        name = tags.get("name:ko") or tags.get("name") or ""
+        if not name:
+            continue
+        ref = clean_text(tags.get("ref") or tags.get("local_ref") or "")
+        sub = f"{area_name} · {ref}" if ref else area_name
+        add_row(name, "BUS", sub, el.get("lat"), el.get("lon"))
+print("서울/경기 포함 중간 합계:", len(rows))
+
+# 3. 전국 기타 지역 버스정류장 수집 (공공데이터포털 TAGO)
+if API_KEY:
+    encoded_key = urllib.parse.quote(API_KEY, safe="") if "%" not in API_KEY else API_KEY
+    try:
+        c_url = f"https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getCtyCodeList?serviceKey={encoded_key}&numOfRows=500&_type=json"
+        cr = requests.get(c_url, timeout=20)
+        c_items = cr.json().get("response", {}).get("body", {}).get("items", {}).get("item", [])
+        if isinstance(c_items, dict):
+            c_items = [c_items]
+
+        for c in c_items:
+            city_code = c.get("citycode")
+            city_name = clean_text(c.get("cityname"))
+            if not city_code:
+                continue
+            for page in range(1, 20):
+                try:
+                    b_url = f"https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnNoList?serviceKey={encoded_key}&cityCode={city_code}&numOfRows=1000&pageNo={page}&_type=json"
+                    br = requests.get(b_url, timeout=15)
+                    if br.status_code != 200:
+                        break
+                    items = br.json().get("response", {}).get("body", {}).get("items", {})
+                    if isinstance(items, dict):
+                        items = items.get("item", [])
+                    if not items:
+                        break
+                    if isinstance(items, dict):
+                        items = [items]
+                    for it in items:
+                        nodeno = clean_text(it.get("nodeno"))
+                        sub = f"{city_name} · {nodeno}" if nodeno else city_name
+                        add_row(it.get("nodenm"), "BUS", sub, it.get("gpslati"), it.get("gpslong"))
+                    if len(items) < 1000:
+                        break
+                except Exception:
+                    break
+    except Exception as e:
+        print("TAGO 수집 오류:", e)
+
+print("최종 총 수집 건수:", len(rows))
+
+if len(rows) >= 500:
     new_csv = "\n".join(rows) + "\n"
     old_csv = ""
     if os.path.exists("stations.csv"):
@@ -103,4 +141,6 @@ if len(rows) >= 50:
                 cur_ver = 0
         with open("version.txt", "w", encoding="utf-8") as f:
             f.write(str(cur_ver + 1))
-        print("업데이트 성공. 새 버전:", cur_ver + 1)
+        print("버전 업데이트 완료:", cur_ver + 1)
+    else:
+        print("변경 사항 없음")
