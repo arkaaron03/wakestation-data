@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import urllib.parse
@@ -41,59 +42,42 @@ def add_row(name, stype, sub, lat, lng, nodeno=""):
             seen_coord.add(key)
             rows.append(f"{name},{stype},{sub},{f_lat:.6f},{f_lng:.6f}")
 
-def fetch_overpass(query):
-    urls = [
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter"
-    ]
-    headers = {"User-Agent": "WakeStation-DataBuilder/1.0"}
-    for url in urls:
-        try:
-            r = requests.post(url, data={"data": query}, headers=headers, timeout=25)
-            if r.status_code == 200:
-                return r.json().get("elements", [])
-        except Exception as e:
-            print("Overpass 재시도:", url, e, flush=True)
-    return []
+# 1. 대한민국 전체 OSM 파일(transit.geojson)에서 지하철역 + 버스정류장 추출
+if os.path.exists("transit.geojson"):
+    try:
+        with open("transit.geojson", "r", encoding="utf-8") as f:
+            geo = json.load(f)
+        for feat in geo.get("features", []):
+            geom = feat.get("geometry") or {}
+            if geom.get("type") != "Point":
+                continue
+            coords = geom.get("coordinates") or []
+            if len(coords) < 2:
+                continue
+            lng, lat = coords[0], coords[1]
+            props = feat.get("properties") or {}
+            name = props.get("name:ko") or props.get("name") or ""
+            if not name:
+                continue
 
-# 1. 전국 지하철역 수집
-subway_q = """
-[out:json][timeout:25];
-(
-  node["railway"="station"]["station"="subway"](33.1,124.6,38.6,131.0);
-  node["railway"="station"]["subway"="yes"](33.1,124.6,38.6,131.0);
-  node["railway"="halt"]["station"="subway"](33.1,124.6,38.6,131.0);
-);
-out body;
-"""
-for el in fetch_overpass(subway_q):
-    tags = el.get("tags", {})
-    name = tags.get("name:ko") or tags.get("name") or ""
-    if not name:
-        continue
-    if not name.endswith("역"):
-        name += "역"
-    line_info = tags.get("line") or tags.get("network") or tags.get("operator") or "지하철"
-    add_row(name, "SUBWAY", line_info, el.get("lat"), el.get("lon"))
-print("1) 지하철역 수집 완료:", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
+            is_subway = (props.get("station") == "subway") or (props.get("subway") == "yes")
+            if is_subway:
+                if not name.endswith("역"):
+                    name += "역"
+                line_info = props.get("line") or props.get("network") or props.get("operator") or "지하철"
+                add_row(name, "SUBWAY", line_info, lat, lng)
+            elif props.get("highway") == "bus_stop":
+                ref = clean_text(props.get("ref") or props.get("local_ref") or "").replace("-", "")
+                city = clean_text(props.get("addr:city") or "")
+                sub = f"{city} · {ref}" if (city and ref) else (city or (f"정류장 · {ref}" if ref else "버스 정류장"))
+                add_row(name, "BUS", sub, lat, lng, ref)
+    except Exception as e:
+        print("GeoJSON 파싱 오류:", e, flush=True)
 
-# 2. 서울특별시 버스정류장 수집
-seoul_bus_q = """
-[out:json][timeout:25];
-node["highway"="bus_stop"](37.428,126.764,37.701,127.184);
-out body;
-"""
-for el in fetch_overpass(seoul_bus_q):
-    tags = el.get("tags", {})
-    name = tags.get("name:ko") or tags.get("name") or ""
-    if not name:
-        continue
-    ref = clean_text(tags.get("ref") or tags.get("local_ref") or "").replace("-", "")
-    add_row(name, "BUS", "서울특별시", el.get("lat"), el.get("lon"), ref)
-print("2) 서울 버스 포함 합계:", len(rows), flush=True)
+print("1) OSM 지하철역:", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
+print("2) OSM 포함 합계:", len(rows), flush=True)
 
-# 3. 전국 기타 지역 버스정류장 병렬 수집 (8개 도시 동시 처리 → 1분 컷)
+# 2. 공공데이터포털 TAGO로 전국 지방 정류장 보강
 def fetch_city_stops(city_item):
     global quota_exceeded
     if quota_exceeded:
@@ -109,12 +93,12 @@ def fetch_city_stops(city_item):
             break
         try:
             b_url = f"https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnNoList?serviceKey={encoded_key}&cityCode={city_code}&numOfRows=1000&pageNo={page}&_type=json"
-            br = requests.get(b_url, timeout=(5, 8))
+            br = requests.get(b_url, timeout=(4, 6))
             if br.status_code != 200:
                 break
             if "LIMITED_NUMBER" in br.text or "SERVICE_KEY" in br.text:
                 quota_exceeded = True
-                print("TAGO 한도/키 제한 감지:", br.text[:120], flush=True)
+                print("TAGO 한도/키 제한:", br.text[:100], flush=True)
                 break
             data = br.json()
             items = data.get("response", {}).get("body", {}).get("items", {})
@@ -137,7 +121,7 @@ if API_KEY:
     try:
         encoded_key = urllib.parse.quote(API_KEY, safe="") if "%" not in API_KEY else API_KEY
         c_url = f"https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getCtyCodeList?serviceKey={encoded_key}&numOfRows=500&_type=json"
-        cr = requests.get(c_url, timeout=10)
+        cr = requests.get(c_url, timeout=8)
         c_items = cr.json().get("response", {}).get("body", {}).get("items", {}).get("item", [])
         if isinstance(c_items, dict):
             c_items = [c_items]
@@ -146,7 +130,7 @@ if API_KEY:
             for f in as_completed(futures):
                 f.result()
     except Exception as e:
-        print("TAGO 목록 오류:", e, flush=True)
+        print("TAGO 오류:", e, flush=True)
 
 print("3) 최종 총 수집 건수:", len(rows), flush=True)
 
