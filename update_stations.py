@@ -1,6 +1,7 @@
 from datetime import datetime
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -19,6 +20,10 @@ except ImportError:
     prepare = None
 
 API_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
+
+VIRTUAL_STOP_RE = re.compile(
+    r"\(\s*가상[^)]*\)|\[\s*가상[^\]]*\]|가상\s*정류[장소]|^가상$|^가상\s|\s가상$"
+)
 
 rows = []
 seen_subway_coord = set()  # (name, "SUBWAY", round_lat, round_lng)
@@ -193,6 +198,9 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
     if not name or f_lat < 33.0 or f_lat > 38.7 or f_lng < 124.5 or f_lng > 131.5:
         return
 
+    if stype == "BUS" and VIRTUAL_STOP_RE.search(name):
+        return
+
     with lock:
         region_label, prov_short = lookup_region(f_lat, f_lng)
 
@@ -299,7 +307,6 @@ def request_tago_json(url, timeout=(5, 12), retries=5):
                 rm = str(header.get("resultMsg") or "")
                 if rc == "00":
                     return data
-                # 99 또는 세션 부족 등 일시적 서버 혼잡은 대기 후 재시도
                 if rc == "99" or "세션" in rm or "BUSY" in rm.upper() or "TEMPORAR" in rm.upper():
                     last_err = f"TAGO 일시 오류 ({rc}): {rm}"
                 else:
@@ -392,7 +399,6 @@ def fetch_tago():
         if not c_items:
             fail_with_alert("TAGO 도시 목록이 비어 있습니다.")
 
-        # 동시 스레드를 3개로 낮춰 TAGO 서버 세션 풀(30개) 포화 방지
         with ThreadPoolExecutor(max_workers=3) as ex:
             futures = [ex.submit(fetch_city_stops, c) for c in c_items]
             for f in as_completed(futures):
