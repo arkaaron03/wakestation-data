@@ -526,10 +526,20 @@ def fetch_tago():
         if not c_items:
             fail_with_alert("TAGO 도시 목록이 비어 있습니다.")
 
+        total_cities = len(c_items)
+        print(f"TAGO 수집 시작: 총 {total_cities}개 도시", flush=True)
+        done_cities = 0
+
         with ThreadPoolExecutor(max_workers=3) as ex:
             futures = [ex.submit(fetch_city_stops, c) for c in c_items]
             for f in as_completed(futures):
                 f.result()
+                done_cities += 1
+                if done_cities % 20 == 0 or done_cities == total_cities:
+                    print(
+                        f"TAGO 진행: {done_cities}/{total_cities} 도시 완료 (누적 {tago_added_count:,}건)",
+                        flush=True,
+                    )
 
         if quota_or_key_error:
             fail_with_alert(alert_reason or "TAGO 인증키 또는 한도 오류")
@@ -553,19 +563,28 @@ def parse_osm():
         fail_with_alert("transit.geojson 파일이 존재하지 않습니다.")
 
     try:
+        print("OSM GeoJSON 파일 읽는 중...", flush=True)
         with open("transit.geojson", "r", encoding="utf-8") as f:
             geo = json.load(f)
 
+        raw_features = geo.get("features", [])
+        print(f"OSM GeoJSON 로드 완료: 총 {len(raw_features):,}개 피처 처리 시작", flush=True)
+
         point_features = []
         poly_features = []
-        for feat in geo.get("features", []):
+        for feat in raw_features:
             gtype = (feat.get("geometry") or {}).get("type")
             if gtype == "Point":
                 point_features.append(feat)
             elif gtype in ("Polygon", "MultiPolygon"):
                 poly_features.append(feat)
 
-        for feat in point_features + poly_features:
+        all_features = point_features + poly_features
+        total_feats = len(all_features)
+        for idx, feat in enumerate(all_features, 1):
+            if idx % 30000 == 0:
+                print(f"OSM 진행: {idx:,}/{total_feats:,} 피처 처리 중...", flush=True)
+
             geom = feat.get("geometry") or {}
             gtype = geom.get("type")
             coords = geom.get("coordinates") or []
@@ -598,6 +617,8 @@ def parse_osm():
                 city = clean_text(props.get("addr:city") or "")
                 sub = f"{city} · {ref}" if (city and ref) else (city or (f"정류장 · {ref}" if ref else "버스 정류장"))
                 add_row(name, "BUS", sub, lat, lng, nodeno=ref, source="OSM")
+
+        print(f"OSM 처리 완료 ({total_feats:,}개 피처)", flush=True)
 
     except Exception as e:
         fail_with_alert(f"OSM GeoJSON 파싱 오류: {e}")
@@ -638,6 +659,7 @@ def main():
     parse_osm()
     print("2) 통합 전 수집 건수:", len(raw_items), flush=True)
 
+    print("근접 동일명 정류장·역 통합 및 정렬 중...", flush=True)
     rows = merge_nearby_items(raw_items)
     print("3) 근접 동일명 통합 후 최종 건수:", len(rows), flush=True)
     print("   - 역(SUBWAY):", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
