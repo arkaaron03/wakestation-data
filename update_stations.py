@@ -4,6 +4,8 @@ import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
+from shapely.geometry import Point, shape
+from shapely.strtree import STRtree
 
 API_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
 rows = []
@@ -12,11 +14,105 @@ seen_seoul_nodeno = set()
 lock = threading.Lock()
 quota_exceeded = False
 
+PROVINCE_SHORT = {
+    "11": "서울",
+    "21": "부산",
+    "22": "대구",
+    "23": "인천",
+    "24": "광주",
+    "25": "대전",
+    "26": "울산",
+    "29": "세종",
+    "31": "경기",
+    "32": "강원",
+    "33": "충북",
+    "34": "충남",
+    "35": "전북",
+    "36": "전남",
+    "37": "경북",
+    "38": "경남",
+    "39": "제주",
+}
+
+geom_list = []
+region_labels = []
+region_tree = None
+
+
 def clean_text(s):
     return str(s or "").replace(",", " ").replace("\r", " ").replace("\n", " ").strip()
 
-def is_inside_seoul(lat, lng):
+
+def format_region_label(prov_code, prov_short, muni):
+    if prov_code == "29":
+        return "세종"
+    if prov_code in ("11", "21", "22", "23", "24", "25", "26"):
+        return f"{prov_short} {muni}"
+    si_idx = muni.find("시")
+    if si_idx > 0 and muni.endswith("구"):
+        muni = muni[: si_idx + 1]
+    return f"{prov_short} {muni}"
+
+
+def load_korea_regions():
+    global region_tree
+    url = "https://raw.githubusercontent.com/southkorea/southkorea-maps/master/kostat/2018/json/skorea-municipalities-2018-geo.json"
+    try:
+        r = requests.get(url, timeout=20)
+        if r.status_code != 200:
+            print("행정구역 지도 다운로드 실패:", r.status_code, flush=True)
+            return
+        geo = r.json()
+        for feat in geo.get("features", []):
+            props = feat.get("properties") or {}
+            code = str(props.get("code") or "")
+            muni = clean_text(props.get("name") or "")
+            geom_dict = feat.get("geometry")
+            if not code or not muni or not geom_dict:
+                continue
+            g = shape(geom_dict)
+            if g.is_empty:
+                continue
+            prov_code = code[:2]
+            prov_short = PROVINCE_SHORT.get(prov_code, "")
+            if not prov_short:
+                continue
+            if muni == "군위군":
+                prov_code = "22"
+                prov_short = "대구"
+            label = format_region_label(prov_code, prov_short, muni)
+            geom_list.append(g)
+            region_labels.append((label, prov_short))
+        if geom_list:
+            region_tree = STRtree(geom_list)
+            print("행정구역 경계 로드 완료:", len(geom_list), "개 시군구", flush=True)
+    except Exception as e:
+        print("행정구역 지도 로드 오류:", e, flush=True)
+
+
+def lookup_region(lat, lng):
+    if region_tree is None:
+        return "", ""
+    pt = Point(lng, lat)
+    try:
+        hits = region_tree.query(pt)
+        for idx in hits:
+            i = int(idx) if not hasattr(idx, "geom_type") else geom_list.index(idx)
+            if geom_list[i].contains(pt) or geom_list[i].covers(pt):
+                return region_labels[i]
+        nearest_idx = region_tree.nearest(pt)
+        if nearest_idx is not None:
+            ni = int(nearest_idx) if not hasattr(nearest_idx, "geom_type") else geom_list.index(nearest_idx)
+            if geom_list[ni].distance(pt) <= 0.015:
+                return region_labels[ni]
+    except Exception:
+        pass
+    return "", ""
+
+
+def is_inside_seoul_fallback(lat, lng):
     return 37.428 <= lat <= 37.701 and 126.764 <= lng <= 127.184
+
 
 def add_row(name, stype, sub, lat, lng, nodeno=""):
     name = clean_text(name)
@@ -30,17 +126,40 @@ def add_row(name, stype, sub, lat, lng, nodeno=""):
         return
 
     with lock:
-        if stype == "BUS" and is_inside_seoul(f_lat, f_lng):
-            if nodeno and nodeno in seen_seoul_nodeno:
-                return
-            if nodeno:
-                seen_seoul_nodeno.add(nodeno)
-            sub = f"서울특별시 · {nodeno}" if nodeno else "서울특별시"
+        region_label, prov_short = lookup_region(f_lat, f_lng)
+
+        if stype == "SUBWAY":
+            if region_label:
+                if not sub:
+                    sub = region_label
+                elif region_label not in sub and prov_short not in sub:
+                    sub = f"{region_label} · {sub}"
+        elif stype == "BUS":
+            is_seoul = (prov_short == "서울") if prov_short else is_inside_seoul_fallback(f_lat, f_lng)
+            if is_seoul:
+                if nodeno and nodeno in seen_seoul_nodeno:
+                    return
+                if nodeno:
+                    seen_seoul_nodeno.add(nodeno)
+                sub = f"서울특별시 · {nodeno}" if nodeno else "서울특별시"
+            elif region_label:
+                if not (prov_short and prov_short in sub):
+                    if nodeno:
+                        sub = f"{region_label} · {nodeno}"
+                    elif sub in ("", "버스 정류장") or sub.startswith("정류장 ·"):
+                        sub = region_label
+                    elif any(part in region_label for part in sub.split()):
+                        sub = region_label
+                    else:
+                        sub = f"{region_label} · {sub}"
 
         key = (name, stype, round(f_lat, 3), round(f_lng, 3))
         if key not in seen_coord:
             seen_coord.add(key)
             rows.append(f"{name},{stype},{sub},{f_lat:.6f},{f_lng:.6f}")
+
+
+load_korea_regions()
 
 # 1. 대한민국 전체 OSM 파일(transit.geojson)에서 지하철역 + 버스정류장 추출
 if os.path.exists("transit.geojson"):
