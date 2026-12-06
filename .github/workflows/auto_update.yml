@@ -11,6 +11,9 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
+    env:
+      MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+      MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
 
@@ -37,17 +40,17 @@ jobs:
         run: python update_stations.py
 
       - name: Send failure alert email
-        if: failure() && secrets.MAIL_USERNAME != '' && secrets.MAIL_PASSWORD != ''
+        if: failure() && env.MAIL_USERNAME != '' && env.MAIL_PASSWORD != ''
         uses: dawidd6/action-send-mail@v24
         with:
           server_address: smtp.gmail.com
           server_port: 465
           secure: true
-          username: ${{ secrets.MAIL_USERNAME }}
-          password: ${{ secrets.MAIL_PASSWORD }}
+          username: ${{ env.MAIL_USERNAME }}
+          password: ${{ env.MAIL_PASSWORD }}
           subject: "[Auto Update Stations] 정류장 데이터 업데이트 실패 알림"
           to: arkaaron03@gmail.com
-          from: ${{ secrets.MAIL_USERNAME }}
+          from: ${{ env.MAIL_USERNAME }}
           body: |
             정류장 및 역 자동 업데이트 작업이 실패했습니다.
             기존 stations.csv 데이터는 덮어쓰지 않고 보존되었습니다.
