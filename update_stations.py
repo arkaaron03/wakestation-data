@@ -25,13 +25,15 @@ VIRTUAL_STOP_RE = re.compile(
     r"\(\s*가상[^)]*\)|\[\s*가상[^\]]*\]|가상\s*정류[장소]|^가상$|^가상\s|\s가상$"
 )
 
-rows = []
-seen_subway_coord = set()  # (name, "SUBWAY", round_lat, round_lng)
-seen_tago_coord = set()    # (name, "BUS", round_lat, round_lng)
-seen_tago_id = set()       # ("TAGO", nodeno, round_lat, round_lng)
-seen_osm_coord = set()     # (name, "BUS", round_lat, round_lng) - nodeno 없는 OSM용
-seen_osm_id = set()        # ("OSM", nodeno, round_lat, round_lng) - 비서울 nodeno 있는 OSM용
-seen_seoul_nodeno = set()  # 서울 버스 정류장 번호 중복 방지
+raw_items = []
+seen_subway_coord = set()   # (name, "SUBWAY", round_lat, round_lng)
+seen_tago_coord = set()     # (name, "BUS", round_lat, round_lng)
+seen_tago_id = set()        # ("TAGO", nodeno, round_lat, round_lng)
+seen_tago_tokens = set()    # (region_key, normalized_nodeno)
+tago_points_by_name = {}    # norm_name -> [(lat, lng), ...]
+seen_osm_coord = set()      # (name, "BUS", round_lat, round_lng)
+seen_osm_id = set()         # ("OSM", nodeno, round_lat, round_lng)
+seen_seoul_nodeno = set()   # 서울 버스 정류장 번호 중복 방지
 lock = threading.Lock()
 thread_local = threading.local()
 
@@ -101,6 +103,36 @@ def clean_text(s):
         .replace("\n", " ")
         .strip()
     )
+
+
+def extract_id_tokens(nodeno):
+    """'07489;47638' -> {'07489', '7489', '47638'} 등 정류장 번호 정규화"""
+    if not nodeno:
+        return set()
+    tokens = set()
+    for part in re.split(r"[;/,\s]+", str(nodeno).strip()):
+        part = part.replace("-", "").strip()
+        if not part:
+            continue
+        tokens.add(part)
+        stripped = part.lstrip("0")
+        if stripped:
+            tokens.add(stripped)
+    return tokens
+
+
+def normalize_name(name):
+    return re.sub(r"[^0-9a-zA-Z가-힣]", "", str(name or "")).lower()
+
+
+def is_near_any(lat, lng, coords_list, max_meters=100.0):
+    max_sq = max_meters * max_meters
+    for t_lat, t_lng in coords_list:
+        dy = (lat - t_lat) * 111000.0
+        dx = (lng - t_lng) * 88000.0
+        if dx * dx + dy * dy <= max_sq:
+            return True
+    return False
 
 
 def shorten_sido(sidonm):
@@ -203,6 +235,8 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
 
     with lock:
         region_label, prov_short = lookup_region(f_lat, f_lng)
+        region_key = region_label or prov_short
+        region_prefix = region_label
 
         if stype == "SUBWAY":
             if region_label:
@@ -220,6 +254,7 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
             if is_seoul:
                 if nodeno and nodeno in seen_seoul_nodeno:
                     return
+                region_prefix = "서울특별시"
                 sub = f"서울특별시 · {nodeno}" if nodeno else "서울특별시"
             elif region_label:
                 if not (prov_short and prov_short in sub):
@@ -244,15 +279,41 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
                     if coord_key in seen_tago_coord:
                         return
                 seen_tago_coord.add(coord_key)
+
+                if nodeno and region_key:
+                    for tok in extract_id_tokens(nodeno):
+                        if len(tok) >= 3:
+                            seen_tago_tokens.add((region_key, tok))
+                norm = normalize_name(name)
+                if norm:
+                    tago_points_by_name.setdefault(norm, []).append((f_lat, f_lng))
+
                 if is_seoul and nodeno:
                     seen_seoul_nodeno.add(nodeno)
                 tago_added_count += 1
             else:
                 if coord_key in seen_tago_coord:
                     return
+
+                osm_tokens = extract_id_tokens(nodeno)
+                if osm_tokens and region_key:
+                    if any(len(tok) >= 3 and (region_key, tok) in seen_tago_tokens for tok in osm_tokens):
+                        return
+                if is_seoul and osm_tokens:
+                    if any(tok in seen_seoul_nodeno for tok in osm_tokens):
+                        return
+
+                if not is_seoul:
+                    norm = normalize_name(name)
+                    if norm and is_near_any(f_lat, f_lng, tago_points_by_name.get(norm, ()), max_meters=100.0):
+                        return
+
                 if nodeno:
                     if is_seoul:
                         seen_seoul_nodeno.add(nodeno)
+                        for tok in osm_tokens:
+                            if len(tok) >= 4:
+                                seen_seoul_nodeno.add(tok)
                     else:
                         osm_id_key = ("OSM", nodeno, round(f_lat, 4), round(f_lng, 4))
                         if osm_id_key in seen_osm_id:
@@ -263,7 +324,73 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
                         return
                     seen_osm_coord.add(coord_key)
 
-        rows.append(f"{name},{stype},{sub},{f_lat:.6f},{f_lng:.6f}")
+        raw_items.append((name, stype, region_prefix, sub, nodeno, f_lat, f_lng))
+
+
+def merge_nearby_items(items):
+    """같은 이름의 근접 정류장(상·하행 등 150m 이내) 및 역(250m 이내)을 1개로 통합"""
+    buckets = {}
+    for item in items:
+        name, stype, _, _, _, _, _ = item
+        key = (stype, normalize_name(name) or name)
+        buckets.setdefault(key, []).append(item)
+
+    merged_rows = []
+    for (stype, _), group in buckets.items():
+        max_meters = 150.0 if stype == "BUS" else 250.0
+        max_sq = max_meters * max_meters
+        clusters = []
+
+        for item in group:
+            name, _, region_prefix, sub, nodeno, lat, lng = item
+            matched = None
+            for cl in clusters:
+                dy = (lat - cl["lat"]) * 111000.0
+                dx = (lng - cl["lng"]) * 88000.0
+                if dx * dx + dy * dy <= max_sq:
+                    matched = cl
+                    break
+
+            if matched is None:
+                clusters.append({
+                    "lat": lat,
+                    "lng": lng,
+                    "items": [item],
+                })
+            else:
+                n = len(matched["items"])
+                matched["lat"] = (matched["lat"] * n + lat) / (n + 1)
+                matched["lng"] = (matched["lng"] * n + lng) / (n + 1)
+                matched["items"].append(item)
+
+        for cl in clusters:
+            c_items = cl["items"]
+            rep_name, _, rep_region, rep_sub, _, _, _ = c_items[0]
+            avg_lat = cl["lat"]
+            avg_lng = cl["lng"]
+
+            if stype == "BUS":
+                ids = []
+                seen_ids = set()
+                for _, _, _, _, nodeno, _, _ in c_items:
+                    if nodeno and nodeno not in seen_ids:
+                        seen_ids.add(nodeno)
+                        ids.append(nodeno)
+
+                if ids and rep_region:
+                    if len(ids) <= 3:
+                        id_str = "/".join(ids)
+                    else:
+                        id_str = f"{ids[0]}/{ids[1]} 외 {len(ids) - 2}개"
+                    final_sub = f"{rep_region} · {id_str}"
+                else:
+                    final_sub = rep_sub
+            else:
+                final_sub = rep_sub
+
+            merged_rows.append(f"{rep_name},{stype},{final_sub},{avg_lat:.6f},{avg_lng:.6f}")
+
+    return merged_rows
 
 
 def check_tago_error_text(text):
@@ -506,11 +633,15 @@ def main():
     load_korea_regions()
 
     fetch_tago()
-    print("1) TAGO 버스정류장:", tago_added_count, flush=True)
+    print("1) TAGO 버스정류장(원본):", tago_added_count, flush=True)
 
     parse_osm()
-    print("2) OSM 모든 역(SUBWAY):", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
-    print("3) 최종 총 수집 건수:", len(rows), flush=True)
+    print("2) 통합 전 수집 건수:", len(raw_items), flush=True)
+
+    rows = merge_nearby_items(raw_items)
+    print("3) 근접 동일명 통합 후 최종 건수:", len(rows), flush=True)
+    print("   - 역(SUBWAY):", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
+    print("   - 버스(BUS):", sum(1 for r in rows if ",BUS," in r), flush=True)
 
     if len(rows) < 10000:
         fail_with_alert(f"최종 수집 건수 부족으로 저장 중단 ({len(rows)}건)")
