@@ -13,6 +13,11 @@ import requests
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 
+try:
+    from shapely import prepare
+except ImportError:
+    prepare = None
+
 API_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
 
 rows = []
@@ -23,6 +28,7 @@ seen_osm_coord = set()     # (name, "BUS", round_lat, round_lng) - nodeno 없는
 seen_osm_id = set()        # ("OSM", nodeno, round_lat, round_lng) - 비서울 nodeno 있는 OSM용
 seen_seoul_nodeno = set()  # 서울 버스 정류장 번호 중복 방지
 lock = threading.Lock()
+thread_local = threading.local()
 
 quota_or_key_error = False
 alert_reason = ""
@@ -55,6 +61,16 @@ SIDO_SHORT_MAP = {
 geom_list = []
 region_labels = []
 region_tree = None
+
+
+class FatalTagoError(Exception):
+    pass
+
+
+def get_http_session():
+    if not hasattr(thread_local, "session"):
+        thread_local.session = requests.Session()
+    return thread_local.session
 
 
 def set_github_output(name, value):
@@ -122,6 +138,8 @@ def load_korea_regions():
                 continue
             if not g.is_valid:
                 g = g.buffer(0)
+            if prepare is not None:
+                prepare(g)
             prov_short = shorten_sido(row.get("sidonm", ""))
             muni = clean_text(row.get("sggnm", ""))
             if not prov_short or not muni:
@@ -148,7 +166,7 @@ def lookup_region(lat, lng):
         hits = region_tree.query(pt)
         for idx in hits:
             i = int(idx) if not hasattr(idx, "geom_type") else geom_list.index(idx)
-            if geom_list[i].contains(pt) or geom_list[i].covers(pt):
+            if geom_list[i].covers(pt):
                 return region_labels[i]
         nearest_idx = region_tree.nearest(pt)
         if nearest_idx is not None:
@@ -222,7 +240,6 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
                     seen_seoul_nodeno.add(nodeno)
                 tago_added_count += 1
             else:
-                # TAGO에서 이미 넣은 정류장과 ~10m 이내 중복이면 스킵
                 if coord_key in seen_tago_coord:
                     return
                 if nodeno:
@@ -239,21 +256,6 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
                     seen_osm_coord.add(coord_key)
 
         rows.append(f"{name},{stype},{sub},{f_lat:.6f},{f_lng:.6f}")
-
-
-def request_with_retry(url, timeout=(5, 10), retries=3):
-    last_err = None
-    for attempt in range(1, retries + 1):
-        try:
-            r = requests.get(url, timeout=timeout)
-            if r.status_code == 200:
-                return r
-            last_err = f"HTTP {r.status_code}"
-        except Exception as e:
-            last_err = str(e)
-        if attempt < retries:
-            time.sleep(1.5 * attempt)
-    raise RuntimeError(last_err or "요청 실패")
 
 
 def check_tago_error_text(text):
@@ -273,6 +275,46 @@ def check_tago_error_text(text):
     ):
         return f"TAGO 인증키 만료 또는 오류: {text[:150]}"
     return ""
+
+
+def request_tago_json(url, timeout=(5, 12), retries=5):
+    session = get_http_session()
+    last_err = ""
+    for attempt in range(1, retries + 1):
+        with lock:
+            if quota_or_key_error:
+                raise FatalTagoError(alert_reason)
+        try:
+            r = session.get(url, timeout=timeout)
+            err_msg = check_tago_error_text(r.text)
+            if err_msg:
+                raise FatalTagoError(err_msg)
+
+            if r.status_code != 200:
+                last_err = f"HTTP {r.status_code}"
+            else:
+                data = r.json()
+                header = data.get("response", {}).get("header", {})
+                rc = str(header.get("resultCode") or "00")
+                rm = str(header.get("resultMsg") or "")
+                if rc == "00":
+                    return data
+                # 99 또는 세션 부족 등 일시적 서버 혼잡은 대기 후 재시도
+                if rc == "99" or "세션" in rm or "BUSY" in rm.upper() or "TEMPORAR" in rm.upper():
+                    last_err = f"TAGO 일시 오류 ({rc}): {rm}"
+                else:
+                    raise FatalTagoError(f"TAGO 응답 오류 ({rc}): {rm}")
+        except FatalTagoError:
+            raise
+        except Exception as e:
+            last_err = str(e)
+
+        if attempt < retries:
+            wait_sec = min(4 * attempt - 1, 15)
+            print(f"[TAGO 재시도 {attempt}/{retries - 1}] {last_err} -> {wait_sec}초 대기", flush=True)
+            time.sleep(wait_sec)
+
+    raise RuntimeError(last_err or "TAGO 요청 실패")
 
 
 def fetch_city_stops(city_item):
@@ -296,23 +338,7 @@ def fetch_city_stops(city_item):
                 "https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnNoList"
                 f"?serviceKey={encoded_key}&cityCode={city_code}&numOfRows=1000&pageNo={page}&_type=json"
             )
-            br = request_with_retry(b_url, timeout=(5, 10), retries=3)
-            err_msg = check_tago_error_text(br.text)
-            if err_msg:
-                with lock:
-                    quota_or_key_error = True
-                    alert_reason = err_msg
-                return
-
-            data = br.json()
-            header = data.get("response", {}).get("header", {})
-            if header.get("resultCode") and header.get("resultCode") != "00":
-                msg = f"TAGO 응답 오류 ({header.get('resultCode')}): {header.get('resultMsg')}"
-                with lock:
-                    quota_or_key_error = True
-                    alert_reason = msg
-                return
-
+            data = request_tago_json(b_url)
             items = (data.get("response", {}).get("body", {}).get("items") or {})
             if isinstance(items, dict):
                 items = items.get("item", [])
@@ -335,6 +361,11 @@ def fetch_city_stops(city_item):
                 )
             if len(items) < 1000:
                 break
+        except FatalTagoError as fe:
+            with lock:
+                quota_or_key_error = True
+                alert_reason = str(fe)
+            return
         except Exception as e:
             print(f"[경고] TAGO 도시 {city_name}({city_code}) 페이지 {page} 실패: {e}", flush=True)
             with lock:
@@ -353,16 +384,7 @@ def fetch_tago():
         f"?serviceKey={encoded_key}&numOfRows=500&_type=json"
     )
     try:
-        cr = request_with_retry(c_url, timeout=(5, 10), retries=3)
-        err_msg = check_tago_error_text(cr.text)
-        if err_msg:
-            fail_with_alert(err_msg)
-
-        c_data = cr.json()
-        header = c_data.get("response", {}).get("header", {})
-        if header.get("resultCode") and header.get("resultCode") != "00":
-            fail_with_alert(f"TAGO 도시코드 조회 오류 ({header.get('resultCode')}): {header.get('resultMsg')}")
-
+        c_data = request_tago_json(c_url)
         c_items_raw = c_data.get("response", {}).get("body", {}).get("items") or {}
         c_items = c_items_raw.get("item", []) if isinstance(c_items_raw, dict) else []
         if isinstance(c_items, dict):
@@ -370,7 +392,8 @@ def fetch_tago():
         if not c_items:
             fail_with_alert("TAGO 도시 목록이 비어 있습니다.")
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        # 동시 스레드를 3개로 낮춰 TAGO 서버 세션 풀(30개) 포화 방지
+        with ThreadPoolExecutor(max_workers=3) as ex:
             futures = [ex.submit(fetch_city_stops, c) for c in c_items]
             for f in as_completed(futures):
                 f.result()
@@ -386,6 +409,8 @@ def fetch_tago():
 
     except SystemExit:
         raise
+    except FatalTagoError as fe:
+        fail_with_alert(str(fe))
     except Exception as e:
         fail_with_alert(f"TAGO API 연결/파싱 실패: {e}")
 
@@ -407,7 +432,6 @@ def parse_osm():
             elif gtype in ("Polygon", "MultiPolygon"):
                 poly_features.append(feat)
 
-        # Point를 먼저 처리해 역 Point와 건물 Polygon 중복 시 Point 우선 채택
         for feat in point_features + poly_features:
             geom = feat.get("geometry") or {}
             gtype = geom.get("type")
