@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import os
 import shutil
@@ -15,9 +16,12 @@ from shapely.strtree import STRtree
 API_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
 
 rows = []
-seen_coord = set()        # (name, stype, round_lat, round_lng)
-seen_tago_id = set()      # ("TAGO", city_code, nodeno)
-seen_seoul_nodeno = set() # 서울 버스 정류장 번호 중복 방지
+seen_subway_coord = set()  # (name, "SUBWAY", round_lat, round_lng)
+seen_tago_coord = set()    # (name, "BUS", round_lat, round_lng)
+seen_tago_id = set()       # ("TAGO", nodeno, round_lat, round_lng)
+seen_osm_coord = set()     # (name, "BUS", round_lat, round_lng) - nodeno 없는 OSM용
+seen_osm_id = set()        # ("OSM", nodeno, round_lat, round_lng) - 비서울 nodeno 있는 OSM용
+seen_seoul_nodeno = set()  # 서울 버스 정류장 번호 중복 방지
 lock = threading.Lock()
 
 quota_or_key_error = False
@@ -45,7 +49,7 @@ SIDO_SHORT_MAP = {
     "경상북도": "경북",
     "경상남도": "경남",
     "제주특별자치도": "제주",
-    "전남광주통합특별시": "전남광주",
+    "전남광주통합특별시": "광주",
 }
 
 geom_list = []
@@ -101,10 +105,14 @@ def format_region_label(prov_short, muni):
 
 
 def load_korea_regions():
-    """최신 대한민국 시군구 경계(admdongkor) 로드 (2026년 개편 포함)"""
+    """최신 대한민국 시군구 경계(admdongkor) 로드"""
     global region_tree
     try:
-        latest_ver = adk.versions()[-1]
+        today_str = datetime.now().strftime("%Y%m%d")
+        all_versions = adk.versions()
+        valid_versions = [v for v in all_versions if v <= today_str]
+        latest_ver = valid_versions[-1] if valid_versions else all_versions[-1]
+
         gdf = adk.get(latest_ver, "sgg", crs="EPSG:4326")
         print(f"admdongkor 버전 로드: {latest_ver}", flush=True)
 
@@ -152,7 +160,7 @@ def lookup_region(lat, lng):
     return "", ""
 
 
-def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM", city_code=""):
+def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM"):
     global tago_added_count
     name = clean_text(name)
     sub = clean_text(sub)
@@ -176,19 +184,16 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM", city_code=""):
                     sub = region_label
                 elif region_label not in sub and prov_short not in sub:
                     sub = f"{region_label} · {sub}"
-            # 지하철역은 같은 역의 Node/Polygon 중복 방지를 위해 소수점 3자리(~100m) 사용
             key = (name, stype, round(f_lat, 3), round(f_lng, 3))
-            if key in seen_coord:
+            if key in seen_subway_coord:
                 return
-            seen_coord.add(key)
+            seen_subway_coord.add(key)
 
         elif stype == "BUS":
             is_seoul = prov_short == "서울"
             if is_seoul:
                 if nodeno and nodeno in seen_seoul_nodeno:
                     return
-                if nodeno:
-                    seen_seoul_nodeno.add(nodeno)
                 sub = f"서울특별시 · {nodeno}" if nodeno else "서울특별시"
             elif region_label:
                 if not (prov_short and prov_short in sub):
@@ -201,25 +206,37 @@ def add_row(name, stype, sub, lat, lng, nodeno="", source="OSM", city_code=""):
                     else:
                         sub = f"{region_label} · {sub}"
 
-            # 상·하행(건너편) 정류장 보존을 위해 소수점 4자리(~10m) 기준 사용
             coord_key = (name, stype, round(f_lat, 4), round(f_lng, 4))
 
             if source == "TAGO":
                 if nodeno:
-                    id_key = ("TAGO", str(city_code), nodeno)
+                    id_key = ("TAGO", nodeno, round(f_lat, 4), round(f_lng, 4))
                     if id_key in seen_tago_id:
                         return
                     seen_tago_id.add(id_key)
                 else:
-                    if coord_key in seen_coord:
+                    if coord_key in seen_tago_coord:
                         return
-                seen_coord.add(coord_key)
+                seen_tago_coord.add(coord_key)
+                if is_seoul and nodeno:
+                    seen_seoul_nodeno.add(nodeno)
                 tago_added_count += 1
             else:
-                # OSM 보강: TAGO에서 이미 넣은 정류장(좌표 ~10m 이내)이면 중복 스킵
-                if coord_key in seen_coord:
+                # TAGO에서 이미 넣은 정류장과 ~10m 이내 중복이면 스킵
+                if coord_key in seen_tago_coord:
                     return
-                seen_coord.add(coord_key)
+                if nodeno:
+                    if is_seoul:
+                        seen_seoul_nodeno.add(nodeno)
+                    else:
+                        osm_id_key = ("OSM", nodeno, round(f_lat, 4), round(f_lng, 4))
+                        if osm_id_key in seen_osm_id:
+                            return
+                        seen_osm_id.add(osm_id_key)
+                else:
+                    if coord_key in seen_osm_coord:
+                        return
+                    seen_osm_coord.add(coord_key)
 
         rows.append(f"{name},{stype},{sub},{f_lat:.6f},{f_lng:.6f}")
 
@@ -270,7 +287,7 @@ def fetch_city_stops(city_item):
         return
 
     encoded_key = urllib.parse.quote(API_KEY, safe="") if "%" not in API_KEY else API_KEY
-    for page in range(1, 50):
+    for page in range(1, 200):
         with lock:
             if quota_or_key_error:
                 return
@@ -296,7 +313,7 @@ def fetch_city_stops(city_item):
                     alert_reason = msg
                 return
 
-            items = data.get("response", {}).get("body", {}).get("items", {})
+            items = (data.get("response", {}).get("body", {}).get("items") or {})
             if isinstance(items, dict):
                 items = items.get("item", [])
             if not items:
@@ -315,7 +332,6 @@ def fetch_city_stops(city_item):
                     it.get("gpslong"),
                     nodeno=nodeno,
                     source="TAGO",
-                    city_code=city_code,
                 )
             if len(items) < 1000:
                 break
@@ -347,7 +363,8 @@ def fetch_tago():
         if header.get("resultCode") and header.get("resultCode") != "00":
             fail_with_alert(f"TAGO 도시코드 조회 오류 ({header.get('resultCode')}): {header.get('resultMsg')}")
 
-        c_items = c_data.get("response", {}).get("body", {}).get("items", {}).get("item", [])
+        c_items_raw = c_data.get("response", {}).get("body", {}).get("items") or {}
+        c_items = c_items_raw.get("item", []) if isinstance(c_items_raw, dict) else []
         if isinstance(c_items, dict):
             c_items = [c_items]
         if not c_items:
@@ -390,7 +407,7 @@ def parse_osm():
             elif gtype in ("Polygon", "MultiPolygon"):
                 poly_features.append(feat)
 
-        # Point를 먼저 처리해 역(Station) Point와 건물 Polygon 중복 시 Point를 우선 채택
+        # Point를 먼저 처리해 역 Point와 건물 Polygon 중복 시 Point 우선 채택
         for feat in point_features + poly_features:
             geom = feat.get("geometry") or {}
             gtype = geom.get("type")
@@ -458,18 +475,16 @@ def save_with_backups(new_csv):
 def main():
     load_korea_regions()
 
-    # TAGO를 먼저 수집하고 OSM으로 서울 및 누락 정류장 보강
     fetch_tago()
     print("1) TAGO 버스정류장:", tago_added_count, flush=True)
 
     parse_osm()
-    print("2) OSM 지하철역:", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
+    print("2) OSM 모든 역(SUBWAY):", sum(1 for r in rows if ",SUBWAY," in r), flush=True)
     print("3) 최종 총 수집 건수:", len(rows), flush=True)
 
     if len(rows) < 10000:
         fail_with_alert(f"최종 수집 건수 부족으로 저장 중단 ({len(rows)}건)")
 
-    # 정렬하여 의미 없는 diff 및 Git 용량 폭증 방지
     rows.sort()
     new_csv = "\n".join(rows) + "\n"
 
